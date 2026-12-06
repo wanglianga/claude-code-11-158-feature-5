@@ -12,12 +12,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import handover as hv
 from .db import (
     HARD_POINT_SEC, PROGRAM_ID, add_todo, bump_version, clock_now, connect, init_db,
     log_event, set_clock, write_tx,
 )
 from .models import (
-    ApproveIn, AudioIn, ClockAdvanceIn, ClockPauseIn, ManualPlanIn, OutlineIn, OverrideIn, ReorderIn,
+    ApproveIn, AudioIn, ClockAdvanceIn, ClockPauseIn, ExtensionIn, HandoverIn, HandoverNoteIn,
+    ItemReasonIn, ItemTextIn, ManualPlanIn, OutlineIn, OverrideIn, ReassignIn, ReorderIn,
     ReturnIn, ScriptIn, StartIn, StopIn, TodoIn, current_user, require, ROLE_LABEL,
 )
 from .recovery import build_recovery, compress_points, fmt, fmt_mmss, points_of
@@ -31,6 +33,11 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         init_db()
+        c = connect()
+        try:
+            hv.ensure_schema(c)
+        finally:
+            c.close()
         yield
 
     app = FastAPI(
@@ -147,6 +154,7 @@ def create_app() -> FastAPI:
         rec = build_recovery(planned, int(anchor), int(p["hardpoint_sec"]),
                              sum(int(s["min_sec"]) for s in planned if s["must_play"]))
         p["plan_anchor_sec"] = anchor
+        active = hv.active_handover(conn)
         return {
             "program": p,
             "user": user,
@@ -165,6 +173,10 @@ def create_app() -> FastAPI:
             "approvals": list_approvals(conn),
             "recovery": rec,
             "elapsed_live_sec": (p["now_sec"] - cur_start) if cur_start else None,
+            "responsibility": hv.responsibility_view(conn),
+            "active_handover": hv.handover_detail(conn, active["id"]) if active else None,
+            "handovers": hv.list_handovers(conn),
+            "extensions": hv.list_extensions(conn),
         }
 
     def refresh_auto_todos(conn, now: float, actor):
@@ -331,7 +343,7 @@ def create_app() -> FastAPI:
             c.close()
 
     @app.post("/api/segments/{sid}/script/return")
-    def return_script(sid: str, body: ReturnIn, user=Depends(require("producer"))):
+    def return_script(sid: str, body: ReturnIn, user=Depends(require("producer", "director"))):
         c = connect()
         try:
             with write_tx(c):
@@ -341,6 +353,9 @@ def create_app() -> FastAPI:
                     raise HTTPException(404, "内容不存在")
                 if seg["status"] in ("airing", "aired"):
                     raise HTTPException(409, "已开播/已播段的稿件只可归档，不能退回改写")
+                # 导播退稿按交接责任域拦截：分段交接后后文归新岗，旧岗无权改已交出的段
+                if user["role"] == "director":
+                    hv.require_scope(c, user, "future", f"退回 {sid} 稿件")
                 if seg["script_status"] not in ("submitted", "returned"):
                     raise HTTPException(409, "尚未交稿，无需退回")
                 c.execute(
@@ -348,7 +363,7 @@ def create_app() -> FastAPI:
                     (body.note, sid),
                 )
                 log_event(c, now, user, "script_returned",
-                          f"制片人退回「{seg['title']}」稿件：{body.note}", sid)
+                          f"{'导播' if user['role'] == 'director' else '制片人'}退回「{seg['title']}」稿件：{body.note}", sid)
                 add_todo(c, now, f"「{seg['title']}」稿件被退回，记者需按意见重交", sid, "rep-1")
                 bump_version(c)
                 return {"ok": True}
@@ -449,11 +464,13 @@ def create_app() -> FastAPI:
 
     # ---------------------------------------------------------------- plan/reorder
     @app.post("/api/plan/reorder")
-    def reorder(body: ReorderIn, user=Depends(require("producer"))):
+    def reorder(body: ReorderIn, user=Depends(require("producer", "director"))):
         c = connect()
         try:
             with write_tx(c):
                 now, _ = clock_now(c)
+                if user["role"] == "director":
+                    hv.require_scope(c, user, "future", "调整待播顺序")
                 planned = planned_segments(c)
                 ids = [s["id"] for s in planned]
                 if sorted(ids) != sorted(body.ordered_ids):
@@ -476,10 +493,11 @@ def create_app() -> FastAPI:
 
     # ---------------------------------------------------------------- clock
     @app.post("/api/clock/pause")
-    def pause_clock(body: ClockPauseIn, user=Depends(require("director"))):
+    def pause_clock(body: ClockPauseIn, user=Depends(require("director", "producer"))):
         c = connect()
         try:
             with write_tx(c):
+                hv.require_air_control(c, user, "暂停节目时钟")
                 now = clock_now(c)[0]
                 set_clock(c, now, False)
                 log_event(c, now, user, "clock", f"导播暂停节目时钟于 {fmt(now)}" +
@@ -490,10 +508,11 @@ def create_app() -> FastAPI:
             c.close()
 
     @app.post("/api/clock/resume")
-    def resume_clock(body: ClockPauseIn, user=Depends(require("director"))):
+    def resume_clock(body: ClockPauseIn, user=Depends(require("director", "producer"))):
         c = connect()
         try:
             with write_tx(c):
+                hv.require_air_control(c, user, "恢复节目时钟")
                 now = clock_now(c)[0]
                 set_clock(c, now, True)
                 log_event(c, now, user, "clock", f"导播恢复节目时钟于 {fmt(now)}")
@@ -503,7 +522,7 @@ def create_app() -> FastAPI:
             c.close()
 
     @app.post("/api/clock/advance")
-    def advance_clock(body: ClockAdvanceIn, user=Depends(require("director"))):
+    def advance_clock(body: ClockAdvanceIn, user=Depends(require("director", "producer"))):
         """Demo helper: move a paused program clock forward to rehearse a late show.
 
         Only allowed while no segment is airing and while the clock is paused,
@@ -512,6 +531,7 @@ def create_app() -> FastAPI:
         c = connect()
         try:
             with write_tx(c):
+                hv.require_air_control(c, user, "推进演示时钟")
                 now, running = clock_now(c)
                 if running:
                     raise HTTPException(409, "请先暂停时钟后再推进演示时间")
@@ -530,11 +550,25 @@ def create_app() -> FastAPI:
 
     # ---------------------------------------------------------------- director
     @app.post("/api/director/start")
-    def director_start(body: StartIn, user=Depends(require("director"))):
+    def director_start(body: StartIn, user=Depends(require("director", "producer"))):
         c = connect()
         try:
             with write_tx(c):
                 now, running = clock_now(c)
+                # 分段交接未完成时，任何导播都不能开始下一条：
+                # 新岗须先逐项确认并完成接班，避免在两岗之间产生责任空档。
+                active = hv.active_handover(c)
+                if active:
+                    raise HTTPException(
+                        403,
+                        f"轮班交接进行中（旧岗→新岗），在新岗逐项确认并完成接班前不能开始下一条；"
+                        f"当前在播段仍由 {active['outgoing_id']} 负责。",
+                    )
+                if user["role"] == "producer":
+                    hv.require_air_control(c, user, "开始播出")
+                else:
+                    # 无进行中交接时也要按最近一次交接的真实责任拦截旧岗
+                    hv.require_scope(c, user, "future", "开始播出下一条")
                 airing = c.execute(
                     "SELECT * FROM segments WHERE program_id=? AND status='airing'",
                     (PROGRAM_ID,)).fetchone()
@@ -568,7 +602,7 @@ def create_app() -> FastAPI:
                     log_event(c, now, user, "clock",
                               f"开始播出「{seg['title']}」，节目时钟自 {fmt(now)} 恢复走动")
                 log_event(c, now, user, "segment_start",
-                          f"导播 {user['name']} 开始「{seg['title']}」（{seg['id']}），"
+                          f"{ROLE_LABEL.get(user['role'], '导播')} {user['name']} 开始「{seg['title']}」（{seg['id']}），"
                           f"计划 {fmt(this['plan_start_sec'])}–{fmt(this['plan_end_sec'])}，"
                           f"稿件 v{seg['script_version']} 快照已保存", seg["id"])
                 bump_version(c)
@@ -577,11 +611,12 @@ def create_app() -> FastAPI:
             c.close()
 
     @app.post("/api/director/stop")
-    def director_stop(body: StopIn, user=Depends(require("director"))):
+    def director_stop(body: StopIn, user=Depends(require("director", "producer"))):
         c = connect()
         try:
             with write_tx(c):
                 now, _ = clock_now(c)
+                hv.require_air_control(c, user, "结束当前在播段")
                 row = c.execute(
                     "SELECT * FROM segments WHERE program_id=? AND status='airing'",
                     (PROGRAM_ID,)).fetchone()
@@ -603,7 +638,7 @@ def create_app() -> FastAPI:
                 )
                 c.execute("UPDATE segments SET status='aired' WHERE id=?", (seg["id"],))
                 log_event(c, now, user, "segment_stop",
-                          f"导播 {user['name']} 结束「{seg['title']}」，实际 {fmt_mmss(dur)}"
+                          f"{ROLE_LABEL.get(user['role'], '导播')} {user['name']} 结束「{seg['title']}」，实际 {fmt_mmss(dur)}"
                           f"（计划 {fmt_mmss(planned_dur)}，"
                           + (f"多播 {fmt_mmss(over)}" if over > 0 else f"少播 {fmt_mmss(-over)}")
                           + "）", seg["id"])
@@ -626,6 +661,7 @@ def create_app() -> FastAPI:
         c = connect()
         try:
             with write_tx(c):
+                hv.require_scope(c, user, "current_air", "申请临时处置")
                 now, _ = clock_now(c)
                 rec = recovery_view(c)
                 if not rec["unrecoverable"]:
@@ -716,6 +752,7 @@ def create_app() -> FastAPI:
                   detail=json.dumps({"mode": "compress"}, ensure_ascii=False))
         add_todo(c, now, f"制片人已批准压缩方案（{proposal['outline_change_count']} 处提纲改动），"
                  "开播前确认主持重交提纲", None, "host-1")
+        bump_version(c)
         return {"ok": True, "mode": "compress", "changed": changed}
 
     def apply_withdraw(c, rec, now, user, withdraw_ids, note):
@@ -766,6 +803,7 @@ def create_app() -> FastAPI:
         log_event(c, now, user, "recovery_approved",
                   f"制片人批准整段撤出方案：撤出 {'、'.join(w['title'] for w in withdrawn)}，"
                   f"保留 {len(keep)} 段合计 {fmt_mmss(total)}，与剩余时间一致")
+        bump_version(c)
         return {"ok": True, "mode": "withdraw", "withdrawn": withdrawn}
 
     def apply_manual(c, rec, now, user, body: ManualPlanIn):
@@ -869,6 +907,8 @@ def create_app() -> FastAPI:
         try:
             with write_tx(c):
                 now, _ = clock_now(c)
+                if user["role"] == "director":
+                    hv.require_scope(c, user, "future", "批准恢复方案")
                 rec = require_recoverable(c)
                 if body.mode == "compress":
                     return apply_compress(c, rec, now, user, body.note)
@@ -882,6 +922,8 @@ def create_app() -> FastAPI:
         try:
             with write_tx(c):
                 now, _ = clock_now(c)
+                if user["role"] == "director":
+                    hv.require_scope(c, user, "future", "提交手工组合")
                 rec = require_recoverable(c)
                 if not body.durations and not body.withdraw_ids:
                     raise HTTPException(422, "手工方案需包含时长调整或撤段")
@@ -963,6 +1005,192 @@ def create_app() -> FastAPI:
 
         return StreamingResponse(iter([TONE_WAV]), media_type="audio/wav",
                                  headers={"Content-Disposition": f'inline; filename="{sid}.wav"'})
+
+    # ---------------------------------------------------------------- segment extension
+    @app.post("/api/segments/{sid}/extension")
+    def confirm_extension(sid: str, body: ExtensionIn, user=Depends(require("host"))):
+        """主持人确认在播访谈延长：不回写已发生事实，只登记预计结束并向交接清单追加衔接问题。"""
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                row = c.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
+                if not row:
+                    raise HTTPException(404, "内容不存在")
+                if row["status"] != "airing":
+                    raise HTTPException(409, "只有正在播出的段才能由主持确认延长")
+                ext_id = hv.request_extension(c, now, user, dict(row), body.reason, body.extend_to_sec)
+                bump_version(c)
+                return {"ok": True, "extension_id": ext_id, "extend_to_sec": body.extend_to_sec}
+        finally:
+            c.close()
+
+    # ---------------------------------------------------------------- handover
+    @app.post("/api/handovers")
+    def create_handover(body: HandoverIn, user=Depends(require("producer"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                h = hv.initiate(c, now, user, body)
+                bump_version(c)
+                return {"ok": True, "handover": hv.handover_detail(c, h["id"])}
+        finally:
+            c.close()
+
+    @app.get("/api/handovers")
+    def get_handovers(user=Depends(current_user)):
+        c = connect()
+        try:
+            return {"handovers": hv.list_handovers(c),
+                    "active_handover": (lambda a: hv.handover_detail(c, a["id"]) if a else None)(
+                        hv.active_handover(c)),
+                    "responsibility": hv.responsibility_view(c)}
+        finally:
+            c.close()
+
+    @app.get("/api/handovers/{hid}")
+    def get_handover(hid: int, user=Depends(current_user)):
+        c = connect()
+        try:
+            return {"handover": hv.handover_detail(c, hid),
+                    "responsibility": hv.responsibility_view(c)}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/items/{item_id}/accept")
+    def accept_handover_item(hid: int, item_id: int, user=Depends(require("director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                hv.accept_item(c, now, user, hid, item_id)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/items/{item_id}/reject")
+    def reject_handover_item(hid: int, item_id: int, body: ItemReasonIn,
+                             user=Depends(require("director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                hv.reject_item(c, now, user, hid, item_id, body.reason)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/items/{item_id}/reset")
+    def reset_handover_item(hid: int, item_id: int, user=Depends(require("director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                hv.reset_item(c, now, user, hid, item_id)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/items/{item_id}/ask")
+    def ask_handover(hid: int, item_id: int, body: ItemTextIn, user=Depends(require("director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                hv.ask_question(c, now, user, hid, item_id, body.text)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/items/{item_id}/answer")
+    def answer_handover(hid: int, item_id: int, body: ItemTextIn, user=Depends(require("director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                hv.answer_question(c, now, user, hid, item_id, body.text)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/note")
+    def note_handover(hid: int, body: HandoverNoteIn, user=Depends(current_user)):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                hv.add_note(c, now, user, hid, body.item_id, body.text)
+                bump_version(c)
+                return {"ok": True}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/complete")
+    def complete_handover(hid: int, user=Depends(require("director"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                h = hv.handover_get(c, hid)
+                if not hv.active_handover(c) or hv.active_handover(c)["id"] != hid:
+                    raise HTTPException(409, "该交接不在进行中")
+                h2 = hv.complete(c, now, user)
+                bump_version(c)
+                return {"ok": True, "handover": hv.handover_detail(c, h2["id"])}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/revoke")
+    def revoke_handover(hid: int, body: ItemReasonIn, user=Depends(current_user)):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                active = hv.active_handover(c)
+                if not active or active["id"] != hid:
+                    raise HTTPException(409, "该交接不在进行中")
+                h2 = hv.revoke(c, now, user, body.reason)
+                bump_version(c)
+                return {"ok": True, "handover": hv.handover_detail(c, h2["id"])}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/reassign")
+    def reassign_handover(hid: int, body: ReassignIn, user=Depends(require("producer"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                active = hv.active_handover(c)
+                if not active or active["id"] != hid:
+                    raise HTTPException(409, "该交接不在进行中")
+                h2 = hv.reassign(c, now, user, body.new_incoming_id, body.reason)
+                bump_version(c)
+                return {"ok": True, "handover": hv.handover_detail(c, h2["id"])}
+        finally:
+            c.close()
+
+    @app.post("/api/handovers/{hid}/emergency")
+    def emergency_handover(hid: int, body: ItemReasonIn, user=Depends(require("producer"))):
+        c = connect()
+        try:
+            with write_tx(c):
+                now, _ = clock_now(c)
+                active = hv.active_handover(c)
+                if not active or active["id"] != hid:
+                    raise HTTPException(409, "该交接不在进行中")
+                h2, unresolved = hv.emergency_takeover(c, now, user, body.reason)
+                bump_version(c)
+                return {"ok": True, "handover": hv.handover_detail(c, h2["id"]),
+                        "unresolved": unresolved}
+        finally:
+            c.close()
 
     # ---------------------------------------------------------------- static
     static_dir = os.path.join(os.path.dirname(__file__), "..", "static")

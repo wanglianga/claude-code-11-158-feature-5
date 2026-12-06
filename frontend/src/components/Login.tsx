@@ -3,10 +3,10 @@ import { api } from "../api";
 import type { User } from "../types";
 
 const ROLE_HINT: Record<string, string> = {
-  producer: "编排串联单、批准恢复方案、退回稿件",
-  reporter: "提交稿件、标记音源就绪、查看退回意见",
-  host: "确认提纲、压缩后重新确认提纲",
-  director: "开始/结束播出、暂停时钟、记录实际",
+  producer: "编排串联单、批准恢复方案、退回稿件、主管发起与应急交接",
+  reporter: "提交稿件、标记音源就绪、查看退回意见与当前负责导播",
+  host: "确认提纲、压缩后重新确认提纲、确认在播段延长",
+  director: "开始/结束播出、暂停时钟、轮班交接逐项确认与责任办理",
 };
 
 export default function Login({ onLogin }: { onLogin: (u: User) => void }) {

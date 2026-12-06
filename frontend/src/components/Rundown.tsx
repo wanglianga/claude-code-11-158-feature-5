@@ -74,7 +74,8 @@ function TimelineTable({
           <th>稿件</th>
           <th>音源</th>
           <th>提纲</th>
-          <th>负责</th>
+          <th>采编负责</th>
+          <th>导播责任</th>
         </tr>
       </thead>
       <tbody>
@@ -115,6 +116,7 @@ function TimelineTable({
                 {outlineDur(s)} {s.outline_diff.length > 0 && <span className="tag comp">改 {s.outline_diff.length} 处</span>}
               </td>
               <td>{owner(state, s)}</td>
+              <td>{directorOwner(state, s)}</td>
             </tr>
           );
         })}
@@ -130,6 +132,17 @@ function outlineDur(s: Segment) {
 
 function owner(state: AppState, s: Segment) {
   return <span className="mini">{s.owner_id === "host-1" ? "主持" : "记者"} {s.owner_id}</span>;
+}
+
+function directorOwner(state: AppState, s: Segment) {
+  const info = state.responsibility.segments[s.id];
+  if (!info || !info.director_name) return <span className="mini muted">当班导播</span>;
+  const cls = info.scope === "现场控制" ? "tag hard" : info.scope === "后文办理" ? "tag comp" : "tag soft";
+  return (
+    <span className="mini">
+      <b>{info.director_name}</b> <span className={cls}>{info.scope}</span>
+    </span>
+  );
 }
 
 export function FactsTable({ state }: { state: AppState }) {

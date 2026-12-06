@@ -123,3 +123,33 @@ class ClockPauseIn(BaseModel):
 class ClockAdvanceIn(BaseModel):
     seconds: int = Field(ge=1, le=900)
     note: str | None = None
+
+
+class HandoverIn(BaseModel):
+    outgoing_id: str = Field(min_length=1, max_length=40)
+    incoming_id: str = Field(min_length=1, max_length=40)
+    planned_at_sec: float | None = None
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class ItemReasonIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class ItemTextIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class HandoverNoteIn(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    item_id: int | None = None
+
+
+class ReassignIn(BaseModel):
+    new_incoming_id: str = Field(min_length=1, max_length=40)
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class ExtensionIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000)
+    extend_to_sec: float = Field(ge=0)

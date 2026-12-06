@@ -1,8 +1,47 @@
 import { useEffect, useState } from "react";
 import type { AppState, OutlinePoint, Segment } from "../types";
-import { fmt, mmss, OUTLINE_LABEL } from "../format";
+import { fmt, mmss, OUTLINE_LABEL, toTimeInput, fromTimeInput } from "../format";
 
 type Run = <T = any>(path: string, body?: unknown, method?: string) => Promise<T | null>;
+
+function ExtensionForm({ state, run, segId }: { state: AppState; run: Run; segId: string }) {
+  const [target, setTarget] = useState(toTimeInput(state.program.now_sec + 120));
+  const [reason, setReason] = useState("");
+  return (
+    <div className="ext-form">
+      <div className="muted small">
+        主持确认当前访谈需要延长：登记预计结束时刻，不回写已发生事实；若交接进行中，
+        会自动形成新岗的待确认衔接问题（拖时改变后文硬点安排）。
+      </div>
+      <div className="row gap wrap">
+        <input className="input" type="time" step="1" value={target}
+               onChange={(e) => setTarget(e.target.value)} />
+        <input className="input grow" placeholder="延长原因，例如：嘉宾还要补充两点"
+               value={reason} onChange={(e) => setReason(e.target.value)} />
+        <button
+          className="btn btn-primary"
+          disabled={reason.trim().length === 0}
+          onClick={async () => {
+            const sec = fromTimeInput(target);
+            if (sec === null) return;
+            const r = await run(`/api/segments/${segId}/extension`,
+              { reason, extend_to_sec: sec });
+            if (r) setReason("");
+          }}
+        >
+          确认延长到该时刻
+        </button>
+      </div>
+      {state.extensions.filter((e) => e.segment_id === segId).length > 0 && (
+        <div className="mini muted">
+          已登记延长：
+          {state.extensions.filter((e) => e.segment_id === segId).map((e) =>
+            `至 ${fmt(e.extend_to_sec)}（+${mmss(e.delta_sec)}）`).join("；")}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function HostDesk({ state, run }: { state: AppState; run: Run }) {
   const current = state.current;
@@ -20,6 +59,7 @@ export default function HostDesk({ state, run }: { state: AppState; run: Run }) 
             {mmss(state.elapsed_live_sec)}
           </div>
           <pre className="outline-preview">{current.outline_text || "（无提纲）"}</pre>
+          <ExtensionForm state={state} run={run} segId={current.id} />
         </section>
       )}
       {upcoming.length === 0 && <div className="empty">没有待准备的主持提纲。</div>}

@@ -192,6 +192,10 @@ def set_clock(conn: sqlite3.Connection, sec: float, running: bool):
 
 def bump_version(conn: sqlite3.Connection):
     conn.execute("UPDATE programs SET state_version=state_version+1 WHERE id=?", (PROGRAM_ID,))
+    # 统一变更收口：在同一写事务内把新出现的在办问题追加为交接清单新事项，
+    # 延迟导入以避免 db ↔ handover 模块加载期循环依赖。
+    from .handover import sync_handover
+    sync_handover(conn, clock_now(conn)[0])
 
 
 def log_event(conn: sqlite3.Connection, now: float, actor: sqlite3.Row | None, type_: str,
@@ -219,6 +223,7 @@ USERS = [
     ("host-1", "林岚", "host", "主持人", "host-token"),
     ("dir-1", "赵野", "director", "导播", "dir1-token"),
     ("dir-2", "韩松", "director", "导播", "dir2-token"),
+    ("dir-3", "周衡", "director", "导播（替补）", "dir3-token"),
 ]
 
 

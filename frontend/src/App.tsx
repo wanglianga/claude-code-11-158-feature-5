@@ -10,6 +10,7 @@ import DirectorDesk from "./components/DirectorDesk";
 import Rundown from "./components/Rundown";
 import FactsPanel from "./components/FactsPanel";
 import Handover from "./components/Handover";
+import ResponsibilityBar from "./components/ResponsibilityBar";
 
 type Tab = "rundown" | "producer" | "reporter" | "host" | "director" | "facts" | "handover";
 
@@ -33,7 +34,7 @@ const TAB_LABEL: Record<Tab, string> = {
   host: "主持提纲",
   director: "导播控制",
   facts: "播出记录",
-  handover: "交班待办",
+  handover: "轮班交接",
 };
 
 export default function App() {
@@ -171,11 +172,13 @@ export default function App() {
         <span className={`conn ${connected ? "on" : ""}`}>{connected ? "实时同步中" : "轮询同步中"}</span>
       </div>
 
+      <ResponsibilityBar state={state} />
+
       <nav className="tabs">
         {tabs.map((t) => (
           <button key={t} className={`tab ${tab === t ? "active" : ""}`} onClick={() => setTab(t)}>
             {TAB_LABEL[t]}
-            {t === "handover" && openTodos(state) > 0 && <span className="badge">{openTodos(state)}</span>}
+            {t === "handover" && handoverBadge(state) > 0 && <span className="badge warn">{handoverBadge(state)}</span>}
             {t === "director" && state.recovery.unrecoverable && <span className="badge warn">!</span>}
           </button>
         ))}
@@ -204,6 +207,11 @@ export default function App() {
 
 function openTodos(s: AppState) {
   return s.todos.filter((t) => t.status === "open").length;
+}
+
+function handoverBadge(s: AppState) {
+  if (!s.active_handover) return 0;
+  return s.active_handover.items.filter((i) => i.status !== "accepted").length;
 }
 
 function fmtDur(sec: number | null) {

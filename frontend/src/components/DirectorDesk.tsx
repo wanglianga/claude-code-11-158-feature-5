@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { AppState } from "../types";
 import { fmt, fromTimeInput, mmss, toTimeInput } from "../format";
+import { airPerm, scopePerm } from "../perm";
 
 type Run = <T = any>(path: string, body?: unknown, method?: string) => Promise<T | null>;
 
@@ -25,6 +26,12 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
 
   const planned = state.schedule;
   const readiness = nxt?.readiness;
+  const air = airPerm(state, "现场播控");
+  const future = scopePerm(state, "future", "后文办理");
+  const handoverActive = !!state.active_handover;
+  const startBlockReason = handoverActive
+    ? "轮班交接进行中，新岗完成接班前不能开始下一条"
+    : future.reason;
 
   return (
     <div className="director">
@@ -59,9 +66,14 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
               </div>
               <div className="row gap">
                 {!confirmStop ? (
-                  <button className="btn btn-danger" onClick={() => setConfirmStop(true)}>
-                    结束本段
-                  </button>
+                  <>
+                    <button className="btn btn-danger" disabled={!air.allow}
+                            title={air.reason}
+                            onClick={() => setConfirmStop(true)}>
+                      结束本段
+                    </button>
+                    {!air.allow && <span className="mini warn">{air.reason}</span>}
+                  </>
                 ) : (
                   <>
                     <button
@@ -129,12 +141,19 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
                 </div>
               )}
               {readiness?.ready && (
-                <button
-                  className="btn btn-primary big"
-                  onClick={async () => run("/api/director/start", { segment_id: nxt.id })}
-                >
-                  开始播出 {nxt.id}
-                </button>
+                <>
+                  <button
+                    className="btn btn-primary big"
+                    disabled={handoverActive || !future.allow}
+                    title={handoverActive ? startBlockReason : future.reason}
+                    onClick={async () => run("/api/director/start", { segment_id: nxt.id })}
+                  >
+                    开始播出 {nxt.id}
+                  </button>
+                  {(handoverActive || !future.allow) && (
+                    <div className="mini warn">{startBlockReason}</div>
+                  )}
+                </>
               )}
               {state.recovery.gap_sec < 0 && (
                 <div className="info-box">
@@ -167,14 +186,16 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
         <div className="row gap">
           <button
             className="btn"
-            disabled={!state.program.clock_running}
+            disabled={!state.program.clock_running || !air.allow}
+            title={air.reason}
             onClick={() => run("/api/clock/pause", { note: "导播暂停" })}
           >
             暂停时钟
           </button>
           <button
             className="btn"
-            disabled={state.program.clock_running}
+            disabled={state.program.clock_running || !air.allow}
+            title={air.reason}
             onClick={() => run("/api/clock/resume", { note: "导播恢复" })}
           >
             恢复时钟
@@ -192,7 +213,8 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
               <button
                 key={s}
                 className="btn"
-                disabled={state.program.clock_running || !!cur}
+                disabled={state.program.clock_running || !!cur || !air.allow}
+                title={air.reason}
                 onClick={() => run("/api/clock/advance", { seconds: s, note: `演示推进 ${s}s` })}
               >
                 +{s} 秒
@@ -203,13 +225,14 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
               type="time"
               step="1"
               value={target}
-              disabled={state.program.clock_running || !!cur}
+              disabled={state.program.clock_running || !!cur || !air.allow}
               onChange={(e) => setTarget(e.target.value)}
               title="把暂停的节目时钟调到指定时刻"
             />
             <button
               className="btn"
-              disabled={state.program.clock_running || !!cur}
+              disabled={state.program.clock_running || !!cur || !air.allow}
+              title={air.reason}
               onClick={() => {
                 const targetSec = fromTimeInput(target);
                 if (targetSec === null) return;
@@ -329,11 +352,13 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
             <div className="row gap">
               <button
                 className="btn btn-primary"
-                disabled={!state.recovery.proposal.feasible}
+                disabled={!state.recovery.proposal.feasible || !future.allow}
+                title={future.reason}
                 onClick={() => run("/api/recovery/approve", { mode: "compress", note: "导播批准压缩" })}
               >
                 批准自动压缩建议
               </button>
+              {!future.allow && <span className="mini warn">{future.reason}</span>}
               <span className="muted small">
                 也可到「制片编排」选择整段撤出或手工组合；所有方案须守恒硬点、保住必播与最短。
               </span>
@@ -348,11 +373,66 @@ export default function DirectorDesk({ state, run }: { state: AppState; run: Run
       </section>
 
       <section className="card">
+        <div className="card-head">
+          <h2>后文办理（未开始内容的稿件退回 / 调序）</h2>
+          <span className={`pill ${future.allow ? "ok" : "danger"}`}>
+            {future.allow ? "你持有后文办理权" : (state.responsibility.future?.name ?? "无") + " 持有后文办理权"}
+          </span>
+        </div>
+        <p className="muted small">
+          分段交接后，未开始内容的办理权归新岗，旧岗无权改已交出的段；服务端会按真实责任拦截。
+        </p>
+        <table className="table compact">
+          <thead>
+            <tr><th>栏目</th><th>稿件</th><th>负责导播</th><th>退稿意见</th><th>操作</th></tr>
+          </thead>
+          <tbody>
+            {state.schedule.map((s) => (
+              <FutureRow key={s.id} seg={s} state={state} run={run} futureAllow={future.allow}
+                         futureReason={future.reason} />
+            ))}
+          </tbody>
+        </table>
+        {!future.allow && <div className="mini warn">{future.reason}</div>}
+      </section>
+
+      <section className="card">
         <h2>现场快照</h2>
         <div className="muted small">
           两导播同时点开始时只有一个成功；本段开播后，已播事实与过去实际时长不可回写。
         </div>
       </section>
     </div>
+  );
+}
+
+function FutureRow({ seg, state, run, futureAllow, futureReason }: {
+  seg: AppState["schedule"][number]; state: AppState; run: Run;
+  futureAllow: boolean; futureReason: string;
+}) {
+  const [note, setNote] = useState("");
+  const owner = state.responsibility.segments[seg.id]?.director_name;
+  const canReturn = seg.script_status === "submitted";
+  return (
+    <tr>
+      <td><b>{seg.id}</b> {seg.title}</td>
+      <td className="mini">{seg.script_status === "submitted" ? `已交稿 v${seg.script_version}` : seg.script_status}</td>
+      <td className="mini">{owner ?? "当班导播"}</td>
+      <td>
+        <input className="input" placeholder="退稿原因，如：事实错误须补稿" value={note}
+               disabled={!futureAllow} onChange={(e) => setNote(e.target.value)} />
+      </td>
+      <td>
+        <button
+          className="btn btn-ghost"
+          disabled={!futureAllow || !canReturn}
+          title={!futureAllow ? futureReason : canReturn ? "" : "尚未交稿，无需退回"}
+          onClick={() => run(`/api/segments/${seg.id}/script/return`,
+            { note: note || "导播退回，请核对后重交" })}
+        >
+          退回稿件
+        </button>
+      </td>
+    </tr>
   );
 }

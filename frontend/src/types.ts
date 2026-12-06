@@ -68,6 +68,7 @@ export interface Segment {
   disposition: string | null;
   unplayed_reason: string | null;
   note: string | null;
+  director_id?: string | null;
   plan_start_sec?: number;
   plan_end_sec?: number;
   readiness: Readiness;
@@ -200,6 +201,111 @@ export interface Program {
   override_at_sec: number | null;
 }
 
+export type HandoverStatus = "staged" | "completed" | "revoked" | "emergency";
+export type ItemStatus = "pending" | "accepted" | "rejected" | "pending_answer";
+export type ResponsibilityMode = "normal" | "staged" | "completed" | "revoked" | "emergency";
+
+export interface HandoverItem {
+  id: number;
+  handover_id: number;
+  code: string;
+  kind: "current" | "material" | "outline" | "hardpoint" | "question" | "link" | string;
+  segment_id: string | null;
+  title: string;
+  summary: string;
+  owner_hint: string | null;
+  status: ItemStatus;
+  is_new: number;
+  reject_reason: string | null;
+  question_text: string | null;
+  detail: Record<string, unknown>;
+  created_at_sec: number;
+  updated_at_sec: number;
+}
+
+export interface HandoverMessage {
+  id: number;
+  handover_id: number;
+  item_id: number | null;
+  author_id: string | null;
+  author_name: string;
+  author_side: "outgoing" | "incoming" | "supervisor" | "system";
+  kind: "question" | "answer" | "note" | "notice";
+  text: string;
+  at_sec: number;
+}
+
+export interface HandoverEvent {
+  id: number;
+  handover_id: number;
+  at_sec: number;
+  actor_id: string | null;
+  actor_name: string;
+  type: string;
+  message: string;
+  detail_json?: string | null;
+}
+
+export interface HandoverUser {
+  id: string;
+  name: string;
+  role: Role;
+  title: string;
+}
+
+export interface Handover {
+  id: number;
+  program_id: string;
+  status: HandoverStatus;
+  protocol: string;
+  outgoing_id: string;
+  incoming_id: string;
+  supervisor_id: string;
+  planned_at_sec: number | null;
+  initiated_at_sec: number;
+  completed_at_sec: number | null;
+  revoked_at_sec: number | null;
+  revoked_by: string | null;
+  revoke_reason: string | null;
+  emergency_at_sec: number | null;
+  emergency_reason: string | null;
+  note: string | null;
+  new_since_issue: number;
+  unresolved: Array<Record<string, unknown>>;
+  detail: Record<string, unknown>;
+  outgoing: HandoverUser;
+  incoming: HandoverUser;
+  supervisor: HandoverUser;
+  items: HandoverItem[];
+  messages: HandoverMessage[];
+  timeline: HandoverEvent[];
+  counts: Record<string, number>;
+}
+
+export interface Responsibility {
+  mode: ResponsibilityMode;
+  current_air: HandoverUser | null;
+  future: HandoverUser | null;
+  segments: Record<string, {
+    director_id: string | null;
+    director_name: string | null;
+    scope: string;
+  }>;
+}
+
+export interface SegmentExtension {
+  id: number;
+  segment_id: string;
+  fact_id: number;
+  requested_by: string;
+  requested_at_sec: number;
+  planned_end_sec: number;
+  extend_to_sec: number;
+  delta_sec: number;
+  reason: string;
+  handover_id: number | null;
+}
+
 export interface AppState {
   program: Program;
   user: User;
@@ -214,4 +320,8 @@ export interface AppState {
   approvals: Approval[];
   recovery: Recovery;
   elapsed_live_sec: number | null;
+  responsibility: Responsibility;
+  active_handover: Handover | null;
+  handovers: Handover[];
+  extensions: SegmentExtension[];
 }
